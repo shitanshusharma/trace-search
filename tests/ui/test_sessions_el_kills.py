@@ -246,3 +246,20 @@ def test_k13_duplicate_pairs_with_odd_spacing_fail_closed(world: World, template
     header = template.format(a=a, b=b)
     assert session_id_from_cookie(header) is None
     assert _get(world, header).status == 401
+
+
+@pytest.mark.parametrize("template", ["session; session={a}", "session={a}; session"])
+def test_k14_bare_session_piece_is_a_second_session_name(world: World, template: str) -> None:
+    """Kills F_skip_valueless: a piece with no '=' still names a cookie (T-W-4, from #75)."""
+    a, _b = _two_sessions(world)
+    header = template.format(a=a)
+    assert session_id_from_cookie(header) is None
+    assert _get(world, header).status == 401
+
+
+def test_k16_session_looking_value_of_another_cookie_is_ignored(world: World) -> None:
+    """Kills F_name_in_value: x=session=B is cookie x, never a second session (T-W-4)."""
+    a, b = _two_sessions(world)
+    assert session_id_from_cookie(f"session={a}; x=session={b}") == a
+    assert session_id_from_cookie(f"x=session={b}; session={a}") == a
+    assert _get(world, f"session={a}; x=session={b}").status == 501
