@@ -14,6 +14,7 @@ from trace_search.ui.sessions import (
 )
 from trace_search.ui.sessions import (
     csrf_matches,
+    host_is_bound,
     is_state_changing,
     request_is_allowed,
     session_id_from_cookie,
@@ -27,6 +28,8 @@ AuthRule = Literal["public", "operator", "admin"]
 _JSON = "application/json"
 _STATIC_PREFIX = "/static/"
 _DECODE_LIMIT = 5
+_TOKEN_ATTR = b'data-csrf="'
+_TOKEN_SLOT = _TOKEN_ATTR + b'"'
 
 STATIC_FILES: dict[str, str] = {
     "login.html": "text/html; charset=utf-8",
@@ -150,12 +153,23 @@ def open_static(root: Path, leaf: str) -> tuple[bytes, str] | None:
 
 
 def serve_login_page(request: UiRequest) -> UiResponse:
-    """Return the sign-in page. Query strings are ignored."""
+    """Return the sign-in page with a fresh login token. Query strings are ignored.
+
+    The token fills the empty ``data-csrf`` attribute on ``<main>``, because the
+    CSP blocks inline script. A page that carries a token is never cached.
+    """
     opened = open_static(request.static_root, "login.html")
     if opened is None:
         return not_found()
     body, content_type = opened
-    return UiResponse(200, body, content_type, False)
+    app = request.app
+    if app is None:
+        return UiResponse(200, body, content_type, False)
+    if body.count(_TOKEN_SLOT) != 1:
+        return not_found()
+    token = app.sessions.issue_login_token().encode("ascii")
+    filled = body.replace(_TOKEN_SLOT, _TOKEN_ATTR + token + b'"', 1)
+    return UiResponse(200, filled, content_type, True)
 
 
 def _from_handler(result: HandlerResult) -> UiResponse:
@@ -216,14 +230,29 @@ def match_route(method: str, url_path: str) -> Route | None:
     return None
 
 
-def _origin_block(request: UiRequest) -> UiResponse | None:
-    """403 when a state-changing request fails the loopback Host/Origin check."""
+def _bound_port(request: UiRequest) -> int | None:
     app = request.app
-    if app is None or not is_state_changing(request.method):
+    if app is not None:
+        return app.port
+    return request.bound_port
+
+
+def _origin_block(request: UiRequest) -> UiResponse | None:
+    """403 before routing for a foreign or missing Host, on every method.
+
+    A state-changing request also needs a loopback Origin. With no app and no
+    bound port the request never came through a socket, so there is nothing
+    to rebind to and the check is skipped.
+    """
+    port = _bound_port(request)
+    if port is None:
         return None
     host_header = request.header_map.get("host")
-    origin_header = request.header_map.get("origin")
-    if request_is_allowed(host_header, origin_header, app.port):
+    if not host_is_bound(host_header, port):
+        return _json_response("forbidden", 403)
+    if not is_state_changing(request.method):
+        return None
+    if request_is_allowed(host_header, request.header_map.get("origin"), port):
         return None
     return _json_response("forbidden", 403)
 

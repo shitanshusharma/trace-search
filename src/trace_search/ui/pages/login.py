@@ -1,9 +1,11 @@
 """Login and logout handlers.
 
-Login is public: it does not require a CSRF token, because there is no
-session yet. It still refuses a bad Host or Origin before this module runs.
-A refused request does not create a session and does not write an audit entry.
-This module never calls ``AuditLog.initialize``.
+Login is public, so there is no session CSRF token yet. Instead it needs a
+single-use login token from ``GET /login``, sent as ``X-CSRF-Token``. A bad
+Host or Origin is refused before this module runs. A missing, wrong or spent
+login token is refused before the body is parsed. A refused request does not
+create a session, count against the limiter or write an audit entry. This
+module never calls ``AuditLog.initialize``.
 """
 
 from __future__ import annotations
@@ -123,10 +125,12 @@ def _open_session(
 
 
 def handle_login(request: UiRequest) -> HandlerResult:
-    """Audit one attempt and, on success, issue a new session id."""
+    """Check the login token, audit one attempt and, on success, issue a session id."""
     app = request.app
     if app is None:
         return HandlerResult(401, error="unauthorized")
+    if not app.sessions.consume_login_token(request.header_map.get("x-csrf-token")):
+        return HandlerResult(403, error="forbidden")
     parsed = parse_login_body(request.body)
     if parsed is None:
         return HandlerResult(401, error="unauthorized")
