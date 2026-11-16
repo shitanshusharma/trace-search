@@ -38,6 +38,10 @@ _SECRET = "session-secret-value"
 _OTHER = "other-secret-value"
 _KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 EPOCH = 1_793_000_000.0
+# T-W-4: POSTs send a loopback Origin and /login sends a login token unless a test
+# passes its own value. Pass ``origin=None`` or ``login_token=None`` to omit one.
+_LOOPBACK = "<loopback>"
+_LOGIN_TOKEN_RE = re.compile(r'<main data-csrf="([A-Za-z0-9_-]{43})">')
 
 
 class Clock:
@@ -106,24 +110,50 @@ def _body(username: str, password: str, *, as_json: bool = False) -> bytes:
     return urllib.parse.urlencode({"username": username, "password": password}).encode("ascii")
 
 
+def _login_token(app: AppState) -> str:
+    """Read a fresh login token from ``GET /login``, the way ``app.js`` does."""
+    page = dispatch(
+        UiRequest("GET", "/login", STATIC_DIR, b"", {"host": f"127.0.0.1:{app.port}"}, app)
+    )
+    found = _LOGIN_TOKEN_RE.search(page.body.decode("utf-8"))
+    assert found is not None
+    return found.group(1)
+
+
+def _login_headers(app: AppState) -> dict[str, str]:
+    """Loopback Host, loopback Origin and a fresh login token for a direct POST /login."""
+    return {
+        "host": f"127.0.0.1:{app.port}",
+        "origin": "http" + f"://127.0.0.1:{app.port}",
+        "x-csrf-token": _login_token(app),
+    }
+
+
 def _login(
     world: World,
     username: str,
     password: str,
     *,
     host: str | None = None,
-    origin: str | None = None,
+    origin: str | None = _LOOPBACK,
     cookie: str | None = None,
     include_host: bool = True,
     as_json: bool = False,
     port: int | None = None,
+    login_token: str | None = _LOOPBACK,
 ) -> object:
     bound = world.app.port if port is None else port
     headers: dict[str, str] = {}
     if include_host:
         headers["host"] = f"127.0.0.1:{bound}" if host is None else host
+    if origin == _LOOPBACK:
+        origin = "http" + f"://127.0.0.1:{bound}"
     if origin is not None:
         headers["origin"] = origin
+    if login_token == _LOOPBACK:
+        login_token = _login_token(world.app)
+    if login_token is not None:
+        headers["x-csrf-token"] = login_token
     if cookie is not None:
         headers["cookie"] = cookie
     response = dispatch(
@@ -184,12 +214,14 @@ def _post(
     csrf: str | None,
     *,
     host: str | None = None,
-    origin: str | None = None,
+    origin: str | None = _LOOPBACK,
 ) -> object:
     headers = {
         "cookie": cookie,
         "host": host if host is not None else f"127.0.0.1:{world.app.port}",
     }
+    if origin == _LOOPBACK:
+        origin = "http" + f"://127.0.0.1:{world.app.port}"
     if csrf is not None:
         headers["x-csrf-token"] = csrf
     if origin is not None:
@@ -221,6 +253,16 @@ def _running(app: AppState) -> Iterator[object]:
         thread.join(timeout=5)
 
 
+def _http_login_token(port: int) -> str:
+    """Fetch ``GET /login`` over loopback and read its login token."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", "/login", headers={"Host": f"127.0.0.1:{port}"})
+    page = conn.getresponse().read().decode("utf-8")
+    conn.close()
+    found = _LOGIN_TOKEN_RE.search(page)
+    return "" if found is None else found.group(1)
+
+
 def _exchange(
     port: int,
     method: str,
@@ -230,11 +272,15 @@ def _exchange(
     *,
     extra_host: str | None = None,
 ) -> tuple[int, http.client.HTTPMessage, bytes]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    conn.putrequest(method, path, skip_host=True)
     merged = {"Host": f"127.0.0.1:{port}"}
+    if method not in {"GET", "HEAD"}:
+        merged["Origin"] = "http" + f"://127.0.0.1:{port}"
+    if (method, path) == ("POST", "/login"):
+        merged["X-CSRF-Token"] = _http_login_token(port)
     if headers:
         merged.update(headers)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.putrequest(method, path, skip_host=True)
     if body is not None:
         merged["Content-Length"] = str(len(body))
     for key, value in merged.items():
@@ -301,6 +347,7 @@ def test_session_id_comes_from_token_urlsafe_32(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world.add("ada", "operator", _SECRET)
+    token = _login_token(world.app)
     seen: list[int] = []
     real = secrets.token_urlsafe
 
@@ -309,7 +356,7 @@ def test_session_id_comes_from_token_urlsafe_32(
         return real(nbytes)
 
     monkeypatch.setattr("trace_search.ui.sessions.secrets.token_urlsafe", _wrapped)
-    response = _login(world, "ada", _SECRET)
+    response = _login(world, "ada", _SECRET, login_token=token)
     assert seen == [SESSION_KEY_BYTES, SESSION_KEY_BYTES]
     assert _cookie_value(response) != ""
     assert len(_cookie_value(response)) == 43
@@ -614,7 +661,7 @@ def test_malformed_login_is_not_an_attempt(world: World) -> None:
                 "/login",
                 STATIC_DIR,
                 body,
-                {"host": f"127.0.0.1:{world.app.port}"},
+                _login_headers(world.app),
                 world.app,
             )
         )
@@ -757,7 +804,8 @@ def test_refused_host_does_not_authenticate(world: World, monkeypatch: pytest.Mo
     assert len(world.app.sessions) == 0
 
 
-def test_get_and_head_skip_the_host_check(world: World) -> None:
+def test_get_and_head_also_need_a_loopback_host(world: World) -> None:
+    """T-W-4 (B-114 a): was test_get_and_head_skip_the_host_check, which pinned the gap."""
     page = dispatch(
         UiRequest(
             "GET",
@@ -768,7 +816,8 @@ def test_get_and_head_skip_the_host_check(world: World) -> None:
             world.app,
         )
     )
-    assert page.status == 200
+    assert page.status == 403
+    assert b"<form" not in page.body
     head = dispatch(
         UiRequest(
             "HEAD",
@@ -779,7 +828,7 @@ def test_get_and_head_skip_the_host_check(world: World) -> None:
             world.app,
         )
     )
-    assert head.status == 404
+    assert head.status == 403
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
@@ -794,7 +843,10 @@ def test_non_get_methods_require_a_loopback_host(world: World, method: str) -> N
             "/no-such",
             STATIC_DIR,
             b"",
-            {"host": f"127.0.0.1:{world.app.port}"},
+            {
+                "host": f"127.0.0.1:{world.app.port}",
+                "origin": "http" + f"://127.0.0.1:{world.app.port}",
+            },
             world.app,
         )
     )
@@ -807,7 +859,11 @@ def test_missing_host_is_refused(world: World) -> None:
     assert response.status == 403
     assert len(world.app.sessions) == 0
     assert request_is_allowed(None, None, world.app.port) is False
-    assert request_is_allowed(f"127.0.0.1:{world.app.port}", None, world.app.port) is True
+    # T-W-4 (B-114 b): a missing Origin is refused; it was allowed on main.
+    assert request_is_allowed(f"127.0.0.1:{world.app.port}", None, world.app.port) is False
+    loopback_origin = "http" + f"://127.0.0.1:{world.app.port}"
+    assert request_is_allowed(None, loopback_origin, world.app.port) is False
+    assert request_is_allowed(f"127.0.0.1:{world.app.port}", loopback_origin, world.app.port)
 
 
 def test_login_does_not_initialize_a_missing_audit_log(
@@ -1091,7 +1147,7 @@ def test_deeply_nested_json_is_not_an_attempt(world: World) -> None:
             "/login",
             STATIC_DIR,
             nested,
-            {"host": f"127.0.0.1:{world.app.port}"},
+            _login_headers(world.app),
             world.app,
         )
     )
@@ -1135,9 +1191,12 @@ def test_non_canonical_session_key_is_rejected(world: World) -> None:
 
 def test_direct_host_helper_matches_the_allowlist() -> None:
     port = 8765
-    assert request_is_allowed(f"127.0.0.1:{port}", None, port) is True
-    assert request_is_allowed(f"localhost:{port}", None, port) is True
-    assert request_is_allowed(f"[::1]:{port}", None, port) is True
+    # T-W-4 (B-114 b): a loopback Host with no Origin was True on main; now False.
+    assert request_is_allowed(f"127.0.0.1:{port}", None, port) is False
+    assert request_is_allowed(f"localhost:{port}", None, port) is False
+    assert request_is_allowed(f"[::1]:{port}", None, port) is False
+    for host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
+        assert request_is_allowed(host, "http" + f"://127.0.0.1:{port}", port) is True
     assert request_is_allowed("evil.example:8765", None, port) is False
     assert request_is_allowed(f"127.0.0.1:{port}", "null", port) is False
     assert request_is_allowed(f"127.0.0.1:{port}", f"http://127.0.0.1:{port}", port) is True
@@ -1223,7 +1282,7 @@ def test_duplicate_json_keys_are_not_an_attempt(world: World) -> None:
                 "/login",
                 STATIC_DIR,
                 body,
-                {"host": f"127.0.0.1:{world.app.port}"},
+                _login_headers(world.app),
                 world.app,
             )
         )

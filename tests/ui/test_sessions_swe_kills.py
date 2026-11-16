@@ -22,6 +22,7 @@ from tests.ui.test_sessions import (
     _exchange,
     _get,
     _login,
+    _login_headers,
     _post,
     _running,
 )
@@ -221,7 +222,7 @@ def test_failed_login_with_a_missing_audit_log_does_not_initialize(
         users=users, audit=log, sessions=SessionStore(), limiter=LoginLimiter(), port=8765
     )
     request = UiRequest(
-        "POST", "/login", STATIC_DIR, _body("ada", _OTHER), {"host": "127.0.0.1:8765"}, app
+        "POST", "/login", STATIC_DIR, _body("ada", _OTHER), _login_headers(app), app
     )
     with pytest.raises(Exception):
         dispatch(request)
@@ -240,7 +241,7 @@ def test_failed_login_with_a_missing_audit_log_does_not_initialize(
 def test_blank_usernames_are_not_attempts(world: World, body: bytes) -> None:
     world.add("ada", "operator", _SECRET)
     response = dispatch(
-        UiRequest("POST", "/login", STATIC_DIR, body, {"host": "127.0.0.1:8765"}, world.app)
+        UiRequest("POST", "/login", STATIC_DIR, body, _login_headers(world.app), world.app)
     )
     assert response.status == 401
     assert len(world.app.sessions) == 0
@@ -303,10 +304,13 @@ def test_http_get_with_duplicate_host_still_reads_the_cookie(world: World) -> No
         status, headers, _body_bytes = _exchange(port, "POST", "/login", _body("ada", _SECRET))
         assert status == 200
         key = headers["set-cookie"].split(";", 1)[0].split("=", 1)[1]
-        authed, _h, _b = _exchange(
+        authed, _h, _b = _exchange(port, "GET", "/search", headers={"Cookie": f"session={key}"})
+        assert authed == 501
+        # T-W-4 (B-114 a): a duplicate Host now fails closed on GET too (was 501 on main).
+        duplicate, _dh, _db = _exchange(
             port, "GET", "/search", headers={"Cookie": f"session={key}"}, extra_host="other:1"
         )
-        assert authed == 501
+        assert duplicate == 403
 
 
 def test_built_server_audits_into_the_verified_log(
@@ -325,14 +329,13 @@ def test_built_server_audits_into_the_verified_log(
         app = server.app_state
         assert app is not None
         UserStore(data / "users.sqlite").add_user("ada", "operator", _SECRET)
-        port = app.port
         response = dispatch(
             UiRequest(
                 "POST",
                 "/login",
                 STATIC_DIR,
                 _body("ada", _SECRET),
-                {"host": f"127.0.0.1:{port}"},
+                _login_headers(app),
                 app,
             )
         )
