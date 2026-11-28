@@ -756,8 +756,8 @@ def test_app_js_sends_the_page_token_on_sign_in() -> None:
     assert 'fetch("/login"' in script
 
 
-def _js_function(script: str, name: str, until: str) -> str:
-    start = script.index(f"function {name}(")
+def _js_function(script: str, func: str, until: str) -> str:
+    start = script.index(f"function {func}(")
     return script[start : script.index(until, start)]
 
 
