@@ -40,7 +40,7 @@ def host_is_loopback(host: str) -> bool:
     return bool(parsed.is_loopback)
 
 
-_HEADER_KEYS = ("host", "origin", "cookie", "x-csrf-token")
+_HEADER_KEYS = ("host", "origin", "cookie", "x-csrf-token", "sec-fetch-site")
 
 
 def header_map(headers: Message[str, str]) -> dict[str, str]:

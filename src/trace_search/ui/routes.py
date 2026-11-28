@@ -152,12 +152,24 @@ def open_static(root: Path, leaf: str) -> tuple[bytes, str] | None:
     return None
 
 
+_FETCH_SITE_OK = frozenset({"same-origin", "none"})
+
+
 def serve_login_page(request: UiRequest) -> UiResponse:
     """Return the sign-in page with a fresh login token. Query strings are ignored.
 
     The token fills the empty ``data-csrf`` attribute on ``<main>``, because the
     CSP blocks inline script. A page that carries a token is never cached.
+
+    A browser marks every request with ``Sec-Fetch-Site``. A cross-site or
+    same-site page can send a no-cors GET here, so any value other than
+    ``same-origin`` or ``none`` gets 403 and no token. Otherwise such a page
+    could mint tokens until the cap evicts a real user's. A client that sends no
+    header (curl, a script) is not a browser page and is served as before.
     """
+    fetch_site = request.header_map.get("sec-fetch-site")
+    if fetch_site is not None and fetch_site not in _FETCH_SITE_OK:
+        return _json_response("forbidden", 403)
     opened = open_static(request.static_root, "login.html")
     if opened is None:
         return not_found()

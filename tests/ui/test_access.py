@@ -592,6 +592,96 @@ def test_login_tokens_are_capped_oldest_first(world: World) -> None:
     assert _post_login(world, "ada", _PASSWORD, token=survivor).status == 200
 
 
+# --- B1: a cross-site GET /login must not mint or evict login tokens -------
+
+
+def _login_with(world: World, fetch_site: str | None) -> UiResponse:
+    headers = {"host": _loopback(world)}
+    if fetch_site is not None:
+        headers["sec-fetch-site"] = fetch_site
+    return _call(world, "GET", "/login", headers)
+
+
+@pytest.mark.parametrize("fetch_site", ["cross-site", "same-site", "", "bogus", "Same-Origin"])
+def test_cross_site_login_page_is_403_and_mints_no_token(world: World, fetch_site: str) -> None:
+    kept = _fresh_token(world)
+    before = dict(world.app.sessions._login_tokens)
+    response = _login_with(world, fetch_site)
+    assert response.status == 403
+    assert b"data-csrf" not in response.body
+    assert world.app.sessions._login_tokens == before
+    assert kept in world.app.sessions._login_tokens
+
+
+@pytest.mark.parametrize("fetch_site", ["same-origin", "none", None])
+def test_same_origin_navigation_and_clients_without_the_header_still_get_a_token(
+    world: World, fetch_site: str | None
+) -> None:
+    response = _login_with(world, fetch_site)
+    assert response.status == 200
+    assert _page_token(response) in world.app.sessions._login_tokens
+    assert len(world.app.sessions._login_tokens) == 1
+
+
+def test_live_token_survives_256_cross_site_gets(world: World) -> None:
+    from trace_search.ui.sessions import MAX_LOGIN_TOKENS
+
+    world.add("ada", "operator", _PASSWORD)
+    victim = _fresh_token(world)
+    for _ in range(MAX_LOGIN_TOKENS):
+        assert _login_with(world, "cross-site").status == 403
+    assert list(world.app.sessions._login_tokens) == [victim]
+    assert _post_login(world, "ada", _PASSWORD, token=victim).status == 200
+
+
+def test_cross_site_flood_over_http_cannot_flush_a_login_token(world: World) -> None:
+    from trace_search.ui.sessions import MAX_LOGIN_TOKENS
+
+    world.add("ada", "operator", _PASSWORD)
+    with _serving(world) as port:
+        host = f"127.0.0.1:{port}"
+        origin = "http" + f"://{host}"
+        _s, _h, page = _http(port, "GET", "/login", host=host)
+        victim = _TOKEN_RE.search(page)
+        assert victim is not None
+        for _ in range(MAX_LOGIN_TOKENS):
+            status, _h, body = _http(
+                port, "GET", "/login", host=host, headers={"Sec-Fetch-Site": "cross-site"}
+            )
+            assert status == 403
+            assert b"data-csrf" not in body
+        assert len(world.app.sessions._login_tokens) == 1
+        signed_in, _h, _b = _http(
+            port,
+            "POST",
+            "/login",
+            host=host,
+            headers={
+                "Origin": origin,
+                "Content-Type": "application/json",
+                "X-CSRF-Token": victim.group(1).decode("ascii"),
+            },
+            body=_login_body("ada", _PASSWORD),
+        )
+        assert signed_in == 200
+
+
+def test_duplicate_fetch_site_headers_over_http_fail_closed(world: World) -> None:
+    with _serving(world) as port:
+        host = f"127.0.0.1:{port}"
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("GET", "/login", skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", host)
+        conn.putheader("Sec-Fetch-Site", "same-origin")
+        conn.putheader("Sec-Fetch-Site", "same-origin")
+        conn.endheaders()
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        assert response.status == 403
+    assert world.app.sessions._login_tokens == {}
+
+
 @pytest.mark.parametrize(
     "mangle",
     [
