@@ -30,6 +30,32 @@
     return element.value;
   }
 
+  function pageToken() {
+    var page = document.querySelector("main");
+    return page ? page.getAttribute("data-csrf") || "" : "";
+  }
+
+  function setPageToken(token) {
+    var page = document.querySelector("main");
+    if (page) {
+      page.setAttribute("data-csrf", token);
+    }
+  }
+
+  // A login token is single-use. After a refused sign-in or a sign-out, read a
+  // fresh one from the sign-in page. DOMParser does not run scripts.
+  function refreshLoginToken() {
+    fetch("/login", { credentials: "same-origin" }).then(function (response) {
+      return response.text();
+    }).then(function (html) {
+      var parsed = new DOMParser().parseFromString(html, "text/html");
+      var fresh = parsed.querySelector("main");
+      setPageToken(fresh ? fresh.getAttribute("data-csrf") || "" : "");
+    }).catch(function () {
+      setPageToken("");
+    });
+  }
+
   function sendSignIn() {
     var payload = {
       username: fieldValue("username"),
@@ -37,7 +63,10 @@
     };
     fetch("/login", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": pageToken()
+      },
       credentials: "same-origin",
       body: JSON.stringify(payload)
     }).then(function (response) {
@@ -47,32 +76,32 @@
           if (status) {
             status.textContent = "signed in";
           }
-          var page = document.querySelector("main");
-          if (page) {
-            page.setAttribute("data-csrf", body.csrf_token);
-          }
+          setPageToken(body.csrf_token);
           return;
         }
         if (status) {
           status.textContent = "sign-in refused";
         }
+        refreshLoginToken();
       });
     }).catch(function () {
       var status = document.getElementById("status");
       if (status) {
         status.textContent = "sign-in refused";
       }
+      refreshLoginToken();
     });
   }
 
   function sendSignOut() {
-    var page = document.querySelector("main");
-    var csrf = page ? page.getAttribute("data-csrf") : "";
     fetch("/logout", {
       method: "POST",
       credentials: "same-origin",
-      headers: { "X-CSRF-Token": csrf || "" }
+      headers: { "X-CSRF-Token": pageToken() }
     }).then(function (response) {
+      if (response.ok) {
+        refreshLoginToken();
+      }
       var status = document.getElementById("status");
       if (!status) {
         return;

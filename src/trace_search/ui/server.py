@@ -40,7 +40,7 @@ def host_is_loopback(host: str) -> bool:
     return bool(parsed.is_loopback)
 
 
-_HEADER_KEYS = ("host", "origin", "cookie", "x-csrf-token")
+_HEADER_KEYS = ("host", "origin", "cookie", "x-csrf-token", "sec-fetch-site")
 
 
 def header_map(headers: Message[str, str]) -> dict[str, str]:
@@ -75,6 +75,11 @@ class UiServer(ThreadingHTTPServer):
         self.static_root = static_root
         self.app_state = app_state
         super().__init__(server_address, handler)
+
+    def bound_port(self) -> int | None:
+        """The port this socket is bound to; the Host check compares against it."""
+        port = self.server_address[1]
+        return port if isinstance(port, int) else None
 
     def server_bind(self) -> None:
         super().server_bind()
@@ -131,6 +136,7 @@ class UiHandler(BaseHTTPRequestHandler):
                 self._read_body(),
                 header_map(self.headers),
                 self.server.app_state,
+                self.server.bound_port(),
             )
             response = dispatch(request)
         except Exception:

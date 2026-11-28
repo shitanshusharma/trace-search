@@ -26,6 +26,8 @@ FAILURE_WINDOW_SECONDS = 15 * 60
 BLOCK_SECONDS = 15 * 60
 MAX_FAILURES = 5
 SESSION_KEY_BYTES = 32
+LOGIN_TOKEN_SECONDS = 10 * 60
+MAX_LOGIN_TOKENS = 256
 
 SESSION_COOKIE = "session"
 _SESSION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -80,17 +82,22 @@ def bound_origin_values(port: int) -> frozenset[str]:
     )
 
 
-def request_is_allowed(host_header: str | None, origin_header: str | None, port: int) -> bool:
-    """Refuse a foreign Host, and a present Origin that is not loopback.
+def host_is_bound(host_header: str | None, port: int) -> bool:
+    """True only for a loopback Host naming this process's port. Missing is refused."""
+    return host_header in bound_host_values(port)
 
-    A missing Origin is allowed. Login and every other state-changing request
-    still require this check. CSRF is a separate gate and is still required
-    on authenticated state-changing requests when Origin is absent.
+
+def request_is_allowed(host_header: str | None, origin_header: str | None, port: int) -> bool:
+    """Gate for a state-changing request: loopback Host and loopback Origin.
+
+    A missing Origin is refused, like ``null`` and any foreign origin. The
+    app's own ``fetch()`` POSTs are same-origin, so a browser always sends an
+    allowed Origin for them; only non-browser clients omit it.
     """
-    if host_header not in bound_host_values(port):
+    if not host_is_bound(host_header, port):
         return False
     if origin_header is None:
-        return True
+        return False
     return origin_header in bound_origin_values(port)
 
 
@@ -189,14 +196,20 @@ class UiRequest:
     body: bytes = b""
     header_map: Mapping[str, str] = field(default_factory=dict)
     app: AppState | None = None
+    bound_port: int | None = None
 
 
 class SessionStore:
-    """In-memory sessions. Nothing is written inside the repository."""
+    """In-memory sessions and pre-session login tokens. Nothing is written to disk.
+
+    Login tokens and session CSRF tokens live in separate maps, so neither is
+    ever accepted in place of the other.
+    """
 
     def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self._clock = time.time if clock is None else clock
         self._sessions: dict[str, Session] = {}
+        self._login_tokens: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
@@ -251,6 +264,38 @@ class SessionStore:
             return
         with self._lock:
             self._sessions.pop(session_key, None)
+
+    def _drop_stale_login_tokens(self, now: float) -> None:
+        stale = [
+            token
+            for token, issued in self._login_tokens.items()
+            if now - issued >= LOGIN_TOKEN_SECONDS
+        ]
+        for token in stale:
+            del self._login_tokens[token]
+
+    def issue_login_token(self) -> str:
+        """Mint a single-use login token for ``GET /login``. The oldest is evicted at the cap."""
+        with self._lock:
+            now = self._now()
+            self._drop_stale_login_tokens(now)
+            while len(self._login_tokens) >= MAX_LOGIN_TOKENS:
+                del self._login_tokens[next(iter(self._login_tokens))]
+            token = secrets.token_urlsafe(SESSION_KEY_BYTES)
+            self._login_tokens[token] = now
+            return token
+
+    def consume_login_token(self, provided: str | None) -> bool:
+        """Spend a live login token. Every value is compared with ``csrf_matches``."""
+        if not isinstance(provided, str) or provided == "":
+            return False
+        with self._lock:
+            self._drop_stale_login_tokens(self._now())
+            for token in list(self._login_tokens):
+                if csrf_matches(token, provided):
+                    del self._login_tokens[token]
+                    return True
+        return False
 
 
 class LoginLimiter:

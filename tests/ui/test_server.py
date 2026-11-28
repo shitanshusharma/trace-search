@@ -123,6 +123,8 @@ def _request(
     headers: dict[str, str] = {}
     if body is not None:
         headers["Content-Length"] = str(len(body))
+    if method not in {"GET", "HEAD"}:
+        headers["Origin"] = "http" + f"://127.0.0.1:{port}"
     for _ in range(50):
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
@@ -345,7 +347,7 @@ def test_http_static_query_content_types_and_head_body() -> None:
         denied, denied_headers, _denied_body = _request(port, "GET", "/search")
         sock = socket.create_connection(("127.0.0.1", port), timeout=2)
         try:
-            sock.sendall(b"HEAD /login HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            sock.sendall(b"HEAD /login HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n" % port)
             payload = b""
             while True:
                 chunk = sock.recv(4096)
@@ -857,13 +859,16 @@ def test_route_match_is_exact(path: str) -> None:
 
 
 def test_garbled_request_keeps_status_line_and_security_headers() -> None:
-    requests = (
-        b"GARBAGE\r\n\r\n",
-        b"GET /login HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n",
-        b"GET /login\r\n\r\n",
-    )
+    # T-W-4 (B-114 a): ``GET /login`` as HTTP/0.9 carries no Host header, so it is
+    # now refused with 403 (it got the page on main). The last row keeps the 200 path.
     with _running() as port:
-        for raw in requests:
+        requests = (
+            (b"GARBAGE\r\n\r\n", {b"400"}),
+            (b"GET /login HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n", {b"505"}),
+            (b"GET /login\r\n\r\n", {b"403"}),
+            (b"GET /login HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n" % port, {b"200"}),
+        )
+        for raw, expected in requests:
             sock = socket.create_connection(("127.0.0.1", port), timeout=2)
             try:
                 sock.sendall(raw)
@@ -879,12 +884,16 @@ def test_garbled_request_keeps_status_line_and_security_headers() -> None:
             assert separator == b"\r\n\r\n", raw
             status = head.split(b"\r\n", 1)[0]
             assert status.startswith(b"HTTP/1.0 "), raw
-            assert status.split()[1] in {b"200", b"400", b"505"}, raw
+            assert status.split()[1] in expected, raw
             lowered = head.lower()
             for key, value in _HEADER_VALUES.items():
                 assert f"{key}: {value}".lower().encode() in lowered, raw
             if status.split()[1] == b"200":
                 assert b"<form" in body
+            elif status.split()[1] == b"403":
+                assert b"cache-control: no-store" in lowered
+                assert b"<form" not in body
+                assert json.loads(body) == {"error": "forbidden"}
             else:
                 assert b"cache-control: no-store" in lowered
                 assert json.loads(body) == {"error": "error"}
@@ -909,8 +918,9 @@ def test_bad_content_length_does_not_echo() -> None:
             try:
                 sock.sendall(
                     b"POST /login HTTP/1.1\r\n"
-                    b"Host: 127.0.0.1\r\n"
-                    b"Content-Length: " + raw_length + b"\r\n"
+                    b"Host: 127.0.0.1:%d\r\n"
+                    b"Origin: http://127.0.0.1:%d\r\n"
+                    b"Content-Length: " % (port, port) + raw_length + b"\r\n"
                     b"Connection: close\r\n\r\n"
                 )
                 payload = b""
