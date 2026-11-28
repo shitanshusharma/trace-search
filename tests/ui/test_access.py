@@ -13,7 +13,7 @@ import json
 import re
 import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -592,6 +592,32 @@ def test_login_tokens_are_capped_oldest_first(world: World) -> None:
     assert _post_login(world, "ada", _PASSWORD, token=survivor).status == 200
 
 
+@pytest.mark.parametrize(
+    "mangle",
+    [
+        lambda t: "x" + t,
+        lambda t: t + "x",
+        lambda t: t[1:],
+        lambda t: t[:-1],
+        lambda t: t[: len(t) // 2],
+        lambda t: t + t,
+    ],
+    ids=["prefix", "suffix", "drop-first", "truncated", "half", "doubled"],
+)
+def test_prefixed_truncated_or_suffixed_login_token_is_refused_and_not_spent(
+    world: World, mangle: Callable[[str], str]
+) -> None:
+    world.add("ada", "operator", _PASSWORD)
+    token = _fresh_token(world)
+    refused = _post_login(world, "ada", _PASSWORD, token=mangle(token))
+    assert refused.status == 403
+    assert _set_cookie(refused) is None
+    assert len(world.app.sessions) == 0
+    assert world.app.sessions.consume_login_token(mangle(token)) is False
+    assert token in world.app.sessions._login_tokens
+    assert _post_login(world, "ada", _PASSWORD, token=token).status == 200
+
+
 def test_browser_flow_over_http_uses_the_page_token(world: World) -> None:
     world.add("ada", "operator", _PASSWORD)
     with _serving(world) as port:
@@ -638,3 +664,42 @@ def test_app_js_sends_the_page_token_on_sign_in() -> None:
     assert '"X-CSRF-Token"' in sign_in
     assert 'getAttribute("data-csrf")' in script
     assert 'fetch("/login"' in script
+
+
+def _js_function(script: str, name: str, until: str) -> str:
+    start = script.index(f"function {name}(")
+    return script[start : script.index(until, start)]
+
+
+def test_app_js_refreshes_the_login_token_after_a_refused_sign_in() -> None:
+    script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    sign_in = _js_function(script, "sendSignIn", "function sendSignOut")
+    success, refused, failed = sign_in.partition("}).catch(function () {")
+    assert failed != ""
+    # Success keeps the session token and does not fetch a login token.
+    assert "refreshLoginToken();" not in success[: success.index("return;")]
+    # The refused branch (after the "sign-in refused" status) refreshes ...
+    after_refusal = success[success.index('status.textContent = "sign-in refused"') :]
+    assert after_refusal.count("refreshLoginToken();") == 1
+    # ... and so does a network failure.
+    assert 'status.textContent = "sign-in refused"' in failed
+    assert failed.count("refreshLoginToken();") == 1
+    assert refused == "}).catch(function () {"
+
+
+def test_app_js_refreshes_the_login_token_only_after_a_successful_sign_out() -> None:
+    script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    sign_out = script[script.index("function sendSignOut") :]
+    assert sign_out.count("refreshLoginToken();") == 1
+    guarded = sign_out[sign_out.index("if (response.ok) {") :]
+    assert guarded.index("refreshLoginToken();") < guarded.index("}")
+
+
+def test_app_js_refresh_reads_a_fresh_token_from_the_sign_in_page() -> None:
+    script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    refresh = _js_function(script, "refreshLoginToken", "function sendSignIn")
+    assert 'fetch("/login", { credentials: "same-origin" })' in refresh
+    assert 'parseFromString(html, "text/html")' in refresh
+    assert 'fresh.getAttribute("data-csrf")' in refresh
+    assert 'setPageToken("")' in refresh
+    assert script.count("refreshLoginToken();") == 3
